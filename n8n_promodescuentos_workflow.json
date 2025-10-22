@@ -1,0 +1,160 @@
+{
+  "name": "Promodescuentos Scraper & Scoring",
+  "nodes": [
+    {
+      "parameters": {
+        "triggerTimes": {
+          "item": [
+            {
+              "mode": "everyX",
+              "value": 15,
+              "unit": "minutes"
+            }
+          ]
+        }
+      },
+      "name": "Cron",
+      "type": "n8n-nodes-base.cron",
+      "typeVersion": 1,
+      "position": [
+        250,
+        300
+      ]
+    },
+    {
+      "parameters": {
+        "authentication": "none",
+        "url": "={{ $env.PROMO_BASE_URL || 'https://www.promodescuentos.com/' }}",
+        "options": {
+          "maxRedirects": 5
+        }
+      },
+      "name": "Fetch Deals",
+      "type": "n8n-nodes-base.httpRequest",
+      "typeVersion": 2,
+      "position": [
+        450,
+        300
+      ]
+    },
+    {
+      "parameters": {
+        "functionCode": "const cheerio = require('cheerio');\n\n// Read the HTML from the HTTP node.\nconst html = items[0].body || items[0].binary?.data || items[0].json;\nconst $ = cheerio.load(html);\nconst deals = [];\n// Loop through deal items on the homepage. Adjust selectors if they change.\n$('.cept-deal-item').each((index, element) => {\n  const title = $(element).find('.cept-tt').text().trim();\n  const priceText = $(element).find('.thread-price').text().trim();\n  const link = $(element).find('a.cept-tt').attr('href');\n  const votesText = $(element).find('.vote-temp span').first().text().trim();\n  const votes = parseInt(votesText) || 0;\n  deals.push({ title, priceText, link, votes });\n});\n\n// Return one item per deal so downstream nodes run per deal.\nreturn deals.map(d => ({ json: d }));"
+      },
+      "name": "Parse HTML",
+      "type": "n8n-nodes-base.function",
+      "typeVersion": 1,
+      "position": [
+        650,
+        300
+      ]
+    },
+    {
+      "parameters": {
+        "functionCode": "const axios = require('axios');\n\n// This node takes each parsed deal and calls your local LLM (Ollama) to evaluate it.\n// The LLM should return JSON or text describing whether the deal is good. Adjust the prompt as needed.\nconst results = [];\nfor (const item of items) {\n  const deal = item.json;\n  try {\n    const host = process.env.OLLAMA_HOST || 'http://localhost:11434/api/generate';\n    const prompt = `Eres un verificador de ofertas. Título: ${deal.title}, Precio: ${deal.priceText}, Votos: ${deal.votes}.\nDevuelve solo la palabra OK si la oferta parece legítima y recomendable; de lo contrario devuelve Rechazar.`;\n    const resp = await axios.post(host, {\n      prompt,\n      model: process.env.LLM_MODEL || 'mistral:7b-instruct',\n      stream: false\n    });\n    const output = resp.data?.response || resp.data;\n    results.push({ json: { ...deal, analysis: output } });\n  } catch (error) {\n    results.push({ json: { ...deal, analysis: 'error' } });\n  }\n}\nreturn results;"
+      },
+      "name": "LLM Analysis",
+      "type": "n8n-nodes-base.function",
+      "typeVersion": 1,
+      "position": [
+        850,
+        300
+      ]
+    },
+    {
+      "parameters": {
+        "conditions": {
+          "string": [
+            {
+              "value1": "={{ $json.analysis }}",
+              "operation": "contains",
+              "value2": "OK"
+            }
+          ]
+        }
+      },
+      "name": "Filter Deals",
+      "type": "n8n-nodes-base.if",
+      "typeVersion": 1,
+      "position": [
+        1050,
+        300
+      ]
+    },
+    {
+      "parameters": {
+        "requestMethod": "POST",
+        "url": "=https://api.telegram.org/bot{{$env.TELEGRAM_TOKEN}}/sendMessage",
+        "jsonParameters": true,
+        "options": {},
+        "queryParametersJson": "",
+        "bodyParametersJson": "={\n  \"chat_id\": \"{{$env.TELEGRAM_CHAT_ID}}\",\n  \"text\": `🔥 Oferta detectada: ${$json.title}\nPrecio: ${$json.priceText}\nVotos: ${$json.votes}\nEnlace: ${$json.link}`\n}`"
+      },
+      "name": "Send To Telegram",
+      "type": "n8n-nodes-base.httpRequest",
+      "typeVersion": 2,
+      "position": [
+        1250,
+        250
+      ]
+    }
+  ],
+  "connections": {
+    "Cron": {
+      "main": [
+        [
+          {
+            "node": "Fetch Deals",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Fetch Deals": {
+      "main": [
+        [
+          {
+            "node": "Parse HTML",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Parse HTML": {
+      "main": [
+        [
+          {
+            "node": "LLM Analysis",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "LLM Analysis": {
+      "main": [
+        [
+          {
+            "node": "Filter Deals",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Filter Deals": {
+      "main": [
+        [
+          {
+            "node": "Send To Telegram",
+            "type": "main",
+            "index": 0
+          }
+        ],
+        []
+      ]
+    }
+  }
+}
